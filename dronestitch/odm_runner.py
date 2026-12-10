@@ -8,7 +8,7 @@ from pathlib import Path
 
 DEFAULT_MS_OPTIONS = {
     "radiometric-calibration": "camera+sun",  # DN→반사율(일사센서 사용)
-    "orthophoto-resolution": 4.4,             # cm, PIX4D 지수 해상도와 동일
+    "orthophoto-resolution": "auto",          # cm. auto = 원본 고도·초점거리로 계산한 GSD(98 m→약 4.5 cm)
     "fast-orthophoto": True,                  # 평지(간척지) 기준: 조밀 점군 생략으로 시간 단축
     "skip-3dmodel": True,
     "skip-report": True,
@@ -16,7 +16,7 @@ DEFAULT_MS_OPTIONS = {
     "primary-band": "auto",
 }
 DEFAULT_RGB_OPTIONS = {
-    "orthophoto-resolution": 2.6,
+    "orthophoto-resolution": "auto",          # auto = RGB 원본 GSD(98 m→약 2.6 cm)
     "fast-orthophoto": True,
     "skip-3dmodel": True,
     "skip-report": True,

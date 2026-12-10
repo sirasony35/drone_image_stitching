@@ -179,3 +179,62 @@ def summarize(captures: list[Capture]) -> dict:
         "rel_alt_m": (min(alts), sum(alts) / len(alts), max(alts)) if alts else None,
         "irradiance_range": {k: (min(v), max(v)) for k, v in irr.items()},
     }
+
+
+# ---------------------------------------------------------------------------
+# 지상해상도(GSD) 자동 계산
+# ---------------------------------------------------------------------------
+# 초점거리(px) 정보가 없을 때 쓰는 센서 폭(mm) 표: (기종, 영상 가로 px) → 센서 가로 mm
+_SENSOR_WIDTH_MM = {
+    ("M3M", 5280): 17.3,   # Mavic 3M RGB, 4/3" CMOS
+    ("M3M", 2592): 5.04,   # Mavic 3M MS, 1/2.8" (추정값, XMP 에 CalibratedFocalLength 가 있어 보통 안 씀)
+}
+
+
+def _focal_px(path: Path, xmp: dict) -> float | None:
+    """초점거리를 픽셀 단위로. 1) XMP CalibratedFocalLength(px) 2) EXIF 초점거리(mm)×(가로px/센서폭mm)."""
+    f = _f(xmp, "CalibratedFocalLength")
+    if f:
+        return f
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            w = im.width
+            ex = im.getexif().get_ifd(0x8769)
+            fmm = float(ex.get(0x920A) or 0)          # FocalLength
+            fpx_res = ex.get(0xA20E)                   # FocalPlaneXResolution
+            unit = ex.get(0xA210, 2)                   # 2=inch, 3=cm
+        if fmm and fpx_res:
+            per_mm = float(fpx_res) / (25.4 if unit == 2 else 10.0)
+            return fmm * per_mm
+        sw = _SENSOR_WIDTH_MM.get((str(xmp.get("Model", "")), w))
+        if fmm and sw:
+            return fmm * w / sw
+    except Exception:
+        pass
+    return None
+
+
+def estimate_gsd(paths: list[Path], sample: int = 30) -> dict | None:
+    """원본 영상의 상대고도(m) / 초점거리(px) 로 GSD(m/px) 를 구한다(표본 중앙값).
+
+    GSD = H / f_px.  예) M3M MS, 고도 97.8 m, f 2170 px → 4.5 cm,  고도 45 m → 2.1 cm
+    상대고도는 이륙지점 기준이므로 평지(간척지)에서는 지면고도와 거의 같다. 경사지는 실제와 다를 수 있다.
+    """
+    if not paths:
+        return None
+    step = max(1, len(paths) // sample)
+    vals, alts, fs = [], [], []
+    for p in paths[::step]:
+        x = read_xmp(p)
+        h, f = _f(x, "RelativeAltitude"), _focal_px(Path(p), x)
+        if h and f and h > 1:
+            vals.append(h / f)
+            alts.append(h)
+            fs.append(f)
+    if not vals:
+        return None
+    vals.sort()
+    med = vals[len(vals) // 2]
+    return {"gsd_m": med, "gsd_cm": round(med * 100, 2), "n": len(vals),
+            "rel_alt_m": sorted(alts)[len(alts) // 2], "focal_px": sorted(fs)[len(fs) // 2]}

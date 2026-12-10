@@ -64,6 +64,23 @@ class Pipeline:
         self.captures = [c for c in caps if c.complete]
         return s
 
+    def _resolve_resolution(self, opts: dict, paths, label: str) -> dict:
+        """orthophoto-resolution 이 'auto'(또는 비어 있음)면 원본 GSD 로 채운다. 숫자를 넣으면 그 값 우선."""
+        key = "orthophoto-resolution"
+        v = opts.get(key)
+        if v not in (None, "auto", "AUTO", "Auto"):
+            self.log(f"{label} 해상도(설정값): {v} cm")
+            return opts
+        g = metadata.estimate_gsd(list(paths))
+        if not g:
+            raise RuntimeError(f"{label} 원본에서 GSD 를 계산하지 못했습니다. 설정에 {key} 값을 직접 넣어 주세요.")
+        factor = float(self.cfg.get("resolution_factor", 1.0))
+        cm = round(g["gsd_cm"] * factor, 2)
+        self.log(f"{label} 해상도(자동): {cm} cm  (상대고도 {g['rel_alt_m']:.1f} m, 초점거리 {g['focal_px']:.0f} px, 표본 {g['n']}장)")
+        self.gsd = getattr(self, "gsd", {}) | {label: g | {"used_cm": cm}}
+        (self.work / "gsd.json").write_text(json.dumps(self.gsd, ensure_ascii=False, indent=2), "utf-8")
+        return opts | {key: cm}
+
     # 2) 정사모자이크(멀티스펙트럼) ------------------------------------------
     def odm_ms(self):
         o = self.cfg.get("odm", {})
@@ -71,6 +88,7 @@ class Pipeline:
         imgs = [b.path for c in self.captures for b in c.bands.values()]
         odm_runner.prepare_project(proj, imgs, o.get("link_mode", "hardlink"))
         opts = odm_runner.DEFAULT_MS_OPTIONS | o.get("ms_options", {})
+        opts = self._resolve_resolution(opts, [c.bands["NIR"].path for c in self.captures], "MS")
         self.ortho_ms = odm_runner.run_odm(
             proj, opts, log_path=self.work / "odm_ms.log", dry_run=o.get("dry_run", False),
             engine=o.get("engine", "docker"), odm_path=o.get("odm_path"), gpu=o.get("gpu", False),
@@ -96,6 +114,7 @@ class Pipeline:
         imgs = metadata.scan_rgb_folder(self.rgb_folders)
         odm_runner.prepare_project(proj, imgs, o.get("link_mode", "hardlink"))
         opts = odm_runner.DEFAULT_RGB_OPTIONS | o.get("rgb_options", {})
+        opts = self._resolve_resolution(opts, imgs, "RGB")
         p = odm_runner.run_odm(proj, opts, log_path=self.work / "odm_rgb.log", dry_run=o.get("dry_run", False),
                                engine=o.get("engine", "docker"), odm_path=o.get("odm_path"),
                                gpu=o.get("gpu", False), max_concurrency=o.get("max_concurrency"))

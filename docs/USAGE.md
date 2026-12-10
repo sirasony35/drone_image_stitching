@@ -40,7 +40,14 @@ ODM `--radiometric-calibration camera+sun` 사용. 식(ODM `opendm/multispectral
 집계 격자를 키우면 NDVI r = 0.951(1.9 m), 0.968(4.8 m), NDRE r = 0.907(1.9 m), 0.929(4.8 m).
 NDRE·LCI 는 ODM 이 약 0.017 낮다(밴드별 보정·각도보정 차이로 추정).
 
-## 5. 전체 일자 처리 시 참고
+## 5. 해상도 자동 설정
+`orthophoto-resolution: auto`(기본값)면 원본 XMP 의 상대고도(H)와 초점거리(f, px)로 GSD = H / f 를 계산해 쓴다(표본 30장 중앙값).
+- M3M MS: f = 2170 px → 98 m 에서 4.51 cm(PIX4D 4.45 cm), 45 m 에서 약 2.1 cm
+- RGB: XMP 초점거리(px)가 없으면 EXIF 초점거리(mm)와 센서 폭(4/3", 17.3 mm)으로 계산. [미검증] 표본 RGB 로는 아직 시험 안 함
+- 숫자(cm)를 직접 넣으면 그 값이 우선, `resolution_factor` 로 배수 조정 가능. 사용한 값은 작업폴더 `gsd.json` 에 남는다.
+- 상대고도는 이륙지점 기준이라 평지가 아니면 실제 GSD 와 다를 수 있다.
+
+## 6. 전체 일자 처리 시 참고
 - 한 일자 약 1,300촬영×4밴드(약 5,200장, 50 GB). ODM 메모리 요구가 크다(대략 32 GB 이상 권장, 추정).
   메모리가 부족하면 비행별로 나눠 처리하거나 `ms_options` 에 `split: 400`, `split-overlap: 50` 을 시험.
 - 평지이므로 `fast-orthophoto` 기본값. 둑·수로 경계가 흐리면 `fast-orthophoto: false`.

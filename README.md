@@ -6,7 +6,7 @@ PIX4Dfields 정합영상 폴더와 **같은 형식의 식생지수 GeoTIFF**(NDV
 
 ```
 원본 MS TIF(G/R/RE/NIR) ─ scan(XMP·RTK 점검) ─ ODM(반사율 보정+밴드정렬+정사모자이크)
-   ─ indices(지수, nodata -10000, EPSG:32652, 4.4 cm) ─ compare(PIX4D 대비) ─ fields(필지별 자르기)
+   ─ indices(지수, nodata -10000, EPSG:32652, 해상도는 원본 고도로 자동) ─ compare(PIX4D 대비) ─ fields(필지별 자르기)
 원본 RGB D.JPG ─ ODM ─ GCJ_<날짜>_RGB.tif (2.6 cm, 선택)
 ```
 

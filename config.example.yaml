@@ -13,6 +13,7 @@ work_dir: E:/total_data/drone_image_stitching/work          # ODM 작업 폴더(
 output_dir: E:/total_data/drone_26_data/4.간척지/정합영상_ODM/간척지 261022
 
 indices: [NDVI, GNDVI, NDRE, LCI]
+# resolution_factor: 1.0   # auto 해상도에 곱할 배수(예: 1.5 → 더 거칠게, 처리 시간·용량 감소)
 # max_captures: 40         # 표본 시험: 앞에서부터 N촬영만 사용
 
 odm:
@@ -22,10 +23,10 @@ odm:
   max_concurrency: 8
   link_mode: hardlink      # 같은 NTFS 드라이브면 용량 없이 연결, 안 되면 자동 복사
   ms_options:              # DEFAULT_MS_OPTIONS 덮어쓰기
-    orthophoto-resolution: 4.4
+    orthophoto-resolution: auto   # auto = 원본 XMP(상대고도/초점거리)로 GSD 계산. 숫자(cm)를 넣으면 그 값 사용
     # fast-orthophoto: false   # 품질 우선(시간↑)
   rgb_options:
-    orthophoto-resolution: 2.6
+    orthophoto-resolution: auto
 
 # PIX4D 정합영상과 비교(선택)
 reference_dir: E:/total_data/drone_26_data/4.간척지/정합영상/간척지 261022
