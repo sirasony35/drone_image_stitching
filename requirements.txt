@@ -9,3 +9,4 @@ opencv-python-headless>=4.9
 matplotlib>=3.8
 tifffile>=2024.1
 PyYAML>=6.0
+ExifRead>=3.0         # RGB 사진 EXIF 사전 점검(ODM 과 같은 라이브러리)

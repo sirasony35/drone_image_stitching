@@ -112,6 +112,11 @@ class Pipeline:
         o = self.cfg.get("odm", {})
         proj = self.work / "odm_rgb"
         imgs = metadata.scan_rgb_folder(self.rgb_folders)
+        bad = [p for p in imgs if not metadata.exif_readable(p)]
+        if bad:
+            self.log(f"EXIF 를 읽을 수 없는 RGB 사진 {len(bad)}장 제외:", ", ".join(p.name for p in bad[:10]))
+            (self.work / "rgb_excluded.txt").write_text("\n".join(map(str, bad)), "utf-8")
+            imgs = [p for p in imgs if p not in set(bad)]
         odm_runner.prepare_project(proj, imgs, o.get("link_mode", "hardlink"))
         opts = odm_runner.DEFAULT_RGB_OPTIONS | o.get("rgb_options", {})
         opts = self._resolve_resolution(opts, imgs, "RGB")
@@ -159,9 +164,19 @@ class Pipeline:
         steps = steps or self.cfg.get("steps") or self.STEPS
         if "scan" not in steps and "odm_ms" in steps:
             steps = ["scan", *steps]
+        optional = {"odm_rgb", "compare", "fields"}
+        failed = []
         for s in steps:
             self.log("==>", s)
-            getattr(self, s)()
+            try:
+                getattr(self, s)()
+            except Exception as e:
+                if s not in optional:
+                    raise
+                failed.append(s)
+                self.log(f"[실패] {s}: {e}  → 다음 단계로 계속")
+        if failed:
+            self.log("실패한 선택 단계:", ", ".join(failed), "(--steps 로 해당 단계만 다시 실행 가능)")
 
 
 def load_config(path) -> dict:

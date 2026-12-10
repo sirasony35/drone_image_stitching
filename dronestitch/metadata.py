@@ -238,3 +238,17 @@ def estimate_gsd(paths: list[Path], sample: int = 30) -> dict | None:
     med = vals[len(vals) // 2]
     return {"gsd_m": med, "gsd_cm": round(med * 100, 2), "n": len(vals),
             "rel_alt_m": sorted(alts)[len(alts) // 2], "focal_px": sorted(fs)[len(fs) // 2]}
+
+
+def exif_readable(path: Path) -> bool:
+    """ODM 이 쓰는 exifread 로 EXIF(제조사 MakerNote 포함)를 읽을 수 있는지. 못 읽는 사진은 ODM 을 멈추게 한다."""
+    try:
+        import exifread
+    except ImportError:
+        return True
+    try:
+        with open(path, "rb") as f:
+            exifread.process_file(f, details=True)
+        return True
+    except Exception:
+        return False
