@@ -1,0 +1,38 @@
+# 복사해서 config.local.yaml 등으로 쓰세요(git 제외). 경로는 PC마다 드라이브 문자가 다르니 직접 고칩니다.
+site: GCJ                 # 산출물 접두어 → GCJ_<date>_NDVI.tif (PIX4D 정합영상과 같은 이름 규칙)
+date: "261022"
+
+# 원본 일자 폴더: 아래 비행 폴더(MS TIF 20촬영 이상)와 RGB 폴더(D.JPG)를 자동으로 찾는다
+raw_date_dir: E:/total_data/drone_26_data/4.간척지/원본영상/261022
+# 직접 지정하려면(자동 탐색 대신)
+# ms_folders:
+#   - E:/total_data/drone_26_data/4.간척지/원본영상/261022/DJI_202610221021_004_영역-경로-만들기2
+# rgb_folders: []           # 빈 목록이면 RGB 정사영상 생략
+
+work_dir: E:/total_data/drone_image_stitching/work          # ODM 작업 폴더(대용량, git 제외)
+output_dir: E:/total_data/drone_26_data/4.간척지/정합영상_ODM/간척지 261022
+
+indices: [NDVI, GNDVI, NDRE, LCI]
+# max_captures: 40         # 표본 시험: 앞에서부터 N촬영만 사용
+
+odm:
+  engine: docker           # docker | native(Windows ODM 설치본)
+  # odm_path: C:/ODM       # native 일 때 run.bat 이 있는 폴더
+  gpu: false
+  max_concurrency: 8
+  link_mode: hardlink      # 같은 NTFS 드라이브면 용량 없이 연결, 안 되면 자동 복사
+  ms_options:              # DEFAULT_MS_OPTIONS 덮어쓰기
+    orthophoto-resolution: 4.4
+    # fast-orthophoto: false   # 품질 우선(시간↑)
+  rgb_options:
+    orthophoto-resolution: 2.6
+
+# PIX4D 정합영상과 비교(선택)
+reference_dir: E:/total_data/drone_26_data/4.간척지/정합영상/간척지 261022
+align_to_reference: false  # true면 비교에서 찾은 평면 이동량만큼 결과 좌표를 PIX4D에 맞춤
+
+# 필지별 자르기(선택)
+fields_dir: E:/total_data/drone_26_data/4.간척지/Shapefile
+# fields_output_dir: E:/.../필지별영상_ODM
+
+steps: [scan, odm_ms, indices, odm_rgb, compare, fields]

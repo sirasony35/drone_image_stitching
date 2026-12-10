@@ -1,0 +1,26 @@
+# 데이터·산출물
+*.tif
+*.TIF
+*.tiff
+*.jpg
+*.JPG
+*.png
+*.las
+*.laz
+*.ply
+*.obj
+*.zip
+*.aux.xml
+out/
+outputs/
+work/
+cache/
+_compare_tmp/
+# 환경
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+.vscode/
+config.local.yaml
+config_*.yaml

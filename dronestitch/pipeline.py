@@ -1,0 +1,150 @@
+"""설정 파일(YAML) 기반 전체 파이프라인.
+
+단계: scan → odm_ms → indices → odm_rgb → compare → fields
+"""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import yaml
+
+from . import metadata, odm_runner, indices as idx_mod
+
+
+def find_flight_folders(date_dir: str | Path, min_captures: int = 20) -> tuple[list[Path], list[Path]]:
+    """원본영상/<YYMMDD> 아래에서 MS 비행 폴더와 RGB 폴더를 찾는다(촬영 수가 적은 시험비행 제외)."""
+    ms, rgb = [], []
+    for d in sorted(p for p in Path(date_dir).iterdir() if p.is_dir()):
+        n_ms = len(list(d.glob("*_MS_NIR.TIF")))
+        n_rgb = len(list(d.glob("*_D.JPG")))
+        if n_ms >= min_captures:
+            ms.append(d)
+        elif n_rgb >= min_captures and n_ms == 0:
+            rgb.append(d)
+    return ms, rgb
+
+
+class Pipeline:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.site = cfg.get("site", "GCJ")
+        self.date = str(cfg["date"])
+        self.work = Path(cfg["work_dir"]) / f"{self.site}_{self.date}"
+        self.out = Path(cfg["output_dir"])
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.prefix = f"{self.site}_{self.date}"
+        ms = cfg.get("ms_folders")
+        rgb = cfg.get("rgb_folders")
+        if (not ms or rgb is None) and cfg.get("raw_date_dir"):
+            f_ms, f_rgb = find_flight_folders(cfg["raw_date_dir"])
+            ms = ms or [str(p) for p in f_ms]
+            rgb = rgb if rgb is not None else [str(p) for p in f_rgb]
+        self.ms_folders = [Path(p) for p in ms or []]
+        self.rgb_folders = [Path(p) for p in rgb or []]
+
+    def log(self, *a):
+        print(time.strftime("[%H:%M:%S]"), *a, flush=True)
+
+    # 1) 원본 확인 --------------------------------------------------------
+    def scan(self):
+        caps = metadata.scan_ms_folder(self.ms_folders)
+        limit = self.cfg.get("max_captures")  # 표본 시험용
+        if limit:
+            caps = caps[: int(limit)]
+        s = metadata.summarize(caps)
+        s["ms_folders"] = [str(p) for p in self.ms_folders]
+        s["rgb_folders"] = [str(p) for p in self.rgb_folders]
+        (self.work / "scan_summary.json").write_text(json.dumps(s, ensure_ascii=False, indent=2), "utf-8")
+        self.log("촬영 수", s["captures"], "| RTK", s["rtk_status"], "| 밴드누락", s["incomplete_captures"])
+        if s["rtk_status"].get("fix", 0) < 0.8 * max(1, s["captures"]):
+            self.log("주의: RTK fix 비율이 낮음 → 절대위치 수 m 오차 가능. compare 단계의 shift 값을 확인하세요.")
+        self.captures = [c for c in caps if c.complete]
+        return s
+
+    # 2) 정사모자이크(멀티스펙트럼) ------------------------------------------
+    def odm_ms(self):
+        o = self.cfg.get("odm", {})
+        proj = self.work / "odm_ms"
+        imgs = [b.path for c in self.captures for b in c.bands.values()]
+        odm_runner.prepare_project(proj, imgs, o.get("link_mode", "hardlink"))
+        opts = odm_runner.DEFAULT_MS_OPTIONS | o.get("ms_options", {})
+        self.ortho_ms = odm_runner.run_odm(
+            proj, opts, log_path=self.work / "odm_ms.log", dry_run=o.get("dry_run", False),
+            engine=o.get("engine", "docker"), odm_path=o.get("odm_path"), gpu=o.get("gpu", False),
+            max_concurrency=o.get("max_concurrency"))
+        self.log("MS 정사영상:", self.ortho_ms)
+
+    # 3) 식생지수 ----------------------------------------------------------
+    def indices(self):
+        ortho = Path(self.cfg.get("ms_orthophoto") or getattr(self, "ortho_ms", None)
+                     or odm_runner.find_orthophoto(self.work / "odm_ms"))
+        names = self.cfg.get("indices", ["NDVI", "GNDVI", "NDRE", "LCI"])
+        self.index_paths = idx_mod.write_indices(ortho, self.out, self.prefix, names,
+                                                 band_order=self.cfg.get("band_order"))
+        self.log("지수 저장:", ", ".join(p.name for p in self.index_paths.values()))
+
+    # 4) RGB 정사영상(선택) --------------------------------------------------
+    def odm_rgb(self):
+        if not self.rgb_folders:
+            self.log("RGB 폴더 없음 → 건너뜀")
+            return
+        o = self.cfg.get("odm", {})
+        proj = self.work / "odm_rgb"
+        imgs = metadata.scan_rgb_folder(self.rgb_folders)
+        odm_runner.prepare_project(proj, imgs, o.get("link_mode", "hardlink"))
+        opts = odm_runner.DEFAULT_RGB_OPTIONS | o.get("rgb_options", {})
+        p = odm_runner.run_odm(proj, opts, log_path=self.work / "odm_rgb.log", dry_run=o.get("dry_run", False),
+                               engine=o.get("engine", "docker"), odm_path=o.get("odm_path"),
+                               gpu=o.get("gpu", False), max_concurrency=o.get("max_concurrency"))
+        if p:
+            import shutil
+            shutil.copy2(p, self.out / f"{self.prefix}_RGB.tif")
+
+    # 5) PIX4D 비교 ---------------------------------------------------------
+    def compare(self):
+        ref = self.cfg.get("reference_dir")
+        if not ref:
+            return
+        from .compare import compare_folder, apply_shift
+        names = self.cfg.get("indices", ["NDVI", "GNDVI", "NDRE", "LCI"])
+        rep = compare_folder(self.out, ref, names, self.work / "compare_pix4d.json", ours_prefix=self.prefix)
+        for k, v in rep.items():
+            if isinstance(v, dict):
+                sh, sc = v.get("shift") or {}, v.get("shift_corrected") or {}
+                self.log(f"{k}: 이동 E{sh.get('east_m', 0):+.2f} m N{sh.get('north_m', 0):+.2f} m | "
+                         f"bias {sc.get('bias', float('nan')):+.3f} RMSE {sc.get('rmse', float('nan')):.3f} r {sc.get('r', float('nan')):.3f}")
+        if self.cfg.get("align_to_reference"):
+            sh = rep.get(names[0], {}).get("shift")
+            if sh and sh["response"] > 0.05:
+                apply_shift(list(self.out.glob(f"{self.prefix}_*.tif")), -sh["east_m"], -sh["north_m"])
+                self.log("기준영상 위치로 평행이동 적용")
+
+    # 6) 필지별 자르기 -------------------------------------------------------
+    def fields(self):
+        shp = self.cfg.get("fields_dir")
+        if not shp:
+            return
+        from .fields import load_fields, clip_to_fields
+        rasters = {n: p for n, p in (getattr(self, "index_paths", None) or {
+            n: self.out / f"{self.prefix}_{n}.tif" for n in self.cfg.get("indices", ["NDVI", "GNDVI", "NDRE", "LCI"])}).items()
+            if Path(p).exists()}
+        out = clip_to_fields(rasters, load_fields(shp), self.cfg.get("fields_output_dir", self.out / "필지별"), self.date)
+        self.log("필지별 저장", len(out), "개")
+
+    STEPS = ("scan", "odm_ms", "indices", "odm_rgb", "compare", "fields")
+
+    def run(self, steps=None):
+        steps = steps or self.cfg.get("steps") or self.STEPS
+        if "scan" not in steps and "odm_ms" in steps:
+            steps = ["scan", *steps]
+        for s in steps:
+            self.log("==>", s)
+            getattr(self, s)()
+
+
+def load_config(path) -> dict:
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
