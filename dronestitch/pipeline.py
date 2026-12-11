@@ -81,6 +81,32 @@ class Pipeline:
         (self.work / "gsd.json").write_text(json.dumps(self.gsd, ensure_ascii=False, indent=2), "utf-8")
         return opts | {key: cm}
 
+    def _boundary(self, opts: dict, paths, proj: Path, label: str) -> dict:
+        """촬영 위치(GPS)의 볼록껍질 + 여유(m)로 처리 범위를 제한한다.
+        희소 점군의 엉터리 점 때문에 정사영상 범위가 수 km 로 부풀어 메모리가 터지는 것을 막는다."""
+        if not self.cfg.get("auto_boundary", True) or "boundary" in opts:
+            return opts
+        import geopandas as gpd
+        from shapely.geometry import MultiPoint
+        pts = []
+        for p in list(paths)[:: max(1, len(paths) // 400)]:
+            x = metadata.read_xmp(p)
+            lat, lon = metadata._f(x, "GpsLatitude"), metadata._f(x, "GpsLongitude")
+            if lat and lon:
+                pts.append((lon, lat))
+        if len(pts) < 3:
+            return opts
+        g = gpd.GeoSeries([MultiPoint(pts).convex_hull], crs=4326)
+        utm = g.estimate_utm_crs()
+        buf = float(self.cfg.get("boundary_buffer_m", 60))
+        g = g.to_crs(utm).buffer(buf).to_crs(4326)
+        f = proj / "boundary.geojson"
+        f.write_text(g.to_json(), "utf-8")
+        o = self.cfg.get("odm", {})
+        path = f"/datasets/{proj.name}/boundary.geojson" if o.get("engine", "docker") == "docker" else str(f)
+        self.log(f"{label} 처리 범위 제한: 촬영 위치 + {buf:.0f} m ({f.name})")
+        return opts | {"boundary": path}
+
     # 2) 정사모자이크(멀티스펙트럼) ------------------------------------------
     def odm_ms(self):
         o = self.cfg.get("odm", {})
@@ -89,6 +115,7 @@ class Pipeline:
         odm_runner.prepare_project(proj, imgs, o.get("link_mode", "hardlink"))
         opts = odm_runner.DEFAULT_MS_OPTIONS | o.get("ms_options", {})
         opts = self._resolve_resolution(opts, [c.bands["NIR"].path for c in self.captures], "MS")
+        opts = self._boundary(opts, [c.bands["NIR"].path for c in self.captures], proj, "MS")
         self.ortho_ms = odm_runner.run_odm(
             proj, opts, log_path=self.work / "odm_ms.log", dry_run=o.get("dry_run", False),
             engine=o.get("engine", "docker"), odm_path=o.get("odm_path"), gpu=o.get("gpu", False),
@@ -120,6 +147,7 @@ class Pipeline:
         odm_runner.prepare_project(proj, imgs, o.get("link_mode", "hardlink"))
         opts = odm_runner.DEFAULT_RGB_OPTIONS | o.get("rgb_options", {})
         opts = self._resolve_resolution(opts, imgs, "RGB")
+        opts = self._boundary(opts, imgs, proj, "RGB")
         p = odm_runner.run_odm(proj, opts, log_path=self.work / "odm_rgb.log", dry_run=o.get("dry_run", False),
                                engine=o.get("engine", "docker"), odm_path=o.get("odm_path"),
                                gpu=o.get("gpu", False), max_concurrency=o.get("max_concurrency"))

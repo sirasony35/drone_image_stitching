@@ -13,6 +13,8 @@ work_dir: E:/total_data/drone_image_stitching/work          # ODM 작업 폴더(
 output_dir: E:/total_data/drone_26_data/4.간척지/정합영상_ODM/간척지 261022
 
 indices: [NDVI, GNDVI, NDRE, LCI]
+# auto_boundary: true      # 촬영 위치+여유(m)로 처리 범위 제한(엉터리 점 때문에 범위가 부풀어 메모리 부족 나는 것 방지)
+# boundary_buffer_m: 60
 # resolution_factor: 1.0   # auto 해상도에 곱할 배수(예: 1.5 → 더 거칠게, 처리 시간·용량 감소)
 # max_captures: 40         # 표본 시험: 앞에서부터 N촬영만 사용
 
