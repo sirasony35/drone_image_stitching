@@ -13,11 +13,19 @@ import yaml
 from . import metadata, odm_runner, indices as idx_mod
 
 
+def _count_ms_captures(d: Path) -> int:
+    """폴더 안 MS 촬영 수(빠른 추정). DJI 는 *_MS_NIR.TIF, MicaSense 는 IMG_xxxx_1.tif(하위 SET 폴더 포함)."""
+    n = len(list(d.glob("*_MS_NIR.TIF")))
+    if n:
+        return n
+    return len([p for p in d.rglob("IMG_*_1.tif*") if p.suffix.lower() in (".tif", ".tiff")])
+
+
 def find_flight_folders(date_dir: str | Path, min_captures: int = 20) -> tuple[list[Path], list[Path]]:
     """원본영상/<YYMMDD> 아래에서 MS 비행 폴더와 RGB 폴더를 찾는다(촬영 수가 적은 시험비행 제외)."""
     ms, rgb = [], []
     for d in sorted(p for p in Path(date_dir).iterdir() if p.is_dir()):
-        n_ms = len(list(d.glob("*_MS_NIR.TIF")))
+        n_ms = _count_ms_captures(d)
         n_rgb = len(list(d.glob("*_D.JPG")))
         if n_ms >= min_captures:
             ms.append(d)
@@ -50,7 +58,8 @@ class Pipeline:
 
     # 1) 원본 확인 --------------------------------------------------------
     def scan(self):
-        caps = metadata.scan_ms_folder(self.ms_folders)
+        excl = self.cfg.get("exclude_bands", list(metadata.DEFAULT_EXCLUDE_BANDS))
+        caps = metadata.scan_ms_folder(self.ms_folders, bands=self.cfg.get("ms_bands"), exclude=excl)
         limit = self.cfg.get("max_captures")  # 표본 시험용
         if limit:
             caps = caps[: int(limit)]
@@ -58,6 +67,9 @@ class Pipeline:
         s["ms_folders"] = [str(p) for p in self.ms_folders]
         s["rgb_folders"] = [str(p) for p in self.rgb_folders]
         (self.work / "scan_summary.json").write_text(json.dumps(s, ensure_ascii=False, indent=2), "utf-8")
+        self.log("센서", s["sensor"], "| 사용 밴드", ",".join(s["bands"]),
+                 "(설정 ms_bands 로 지정)" if self.cfg.get("ms_bands") else f"(자동 인식, 제외 {excl})")
+        self.bands = tuple(s["bands"])
         self.log("촬영 수", s["captures"], "| RTK", s["rtk_status"], "| 밴드누락", s["incomplete_captures"])
         if s["rtk_status"].get("fix", 0) < 0.8 * max(1, s["captures"]):
             self.log("주의: RTK fix 비율이 낮음 → 절대위치 수 m 오차 가능. compare 단계의 shift 값을 확인하세요.")
@@ -73,7 +85,11 @@ class Pipeline:
             return opts
         g = metadata.estimate_gsd(list(paths))
         if not g:
-            raise RuntimeError(f"{label} 원본에서 GSD 를 계산하지 못했습니다. 설정에 {key} 값을 직접 넣어 주세요.")
+            # 상대고도·초점거리 XMP 가 없는 센서(예: MicaSense). ODM 은 해상도를 자체 GSD 추정값보다
+            # 세밀하게 만들지 않으므로(--ignore-gsd 가 없을 때) 작은 값을 주면 ODM 추정 GSD 가 쓰인다.
+            self.log(f"{label} 원본 XMP 로 GSD 를 계산하지 못함 → ODM 자체 GSD 추정값 사용. "
+                     f"원하는 값이 있으면 설정에 {key} 를 숫자(cm)로 넣으세요.")
+            return opts | {key: 0.1}
         factor = float(self.cfg.get("resolution_factor", 1.0))
         cm = round(g["gsd_cm"] * factor, 2)
         self.log(f"{label} 해상도(자동): {cm} cm  (상대고도 {g['rel_alt_m']:.1f} m, 초점거리 {g['focal_px']:.0f} px, 표본 {g['n']}장)")
@@ -90,10 +106,9 @@ class Pipeline:
         from shapely.geometry import MultiPoint
         pts = []
         for p in list(paths)[:: max(1, len(paths) // 400)]:
-            x = metadata.read_xmp(p)
-            lat, lon = metadata._f(x, "GpsLatitude"), metadata._f(x, "GpsLongitude")
-            if lat and lon:
-                pts.append((lon, lat))
+            ll = metadata.gps_latlon(p)
+            if ll:
+                pts.append((ll[1], ll[0]))
         if len(pts) < 3:
             return opts
         g = gpd.GeoSeries([MultiPoint(pts).convex_hull], crs=4326)
@@ -114,8 +129,8 @@ class Pipeline:
         imgs = [b.path for c in self.captures for b in c.bands.values()]
         odm_runner.prepare_project(proj, imgs, o.get("link_mode", "hardlink"))
         opts = odm_runner.DEFAULT_MS_OPTIONS | o.get("ms_options", {})
-        opts = self._resolve_resolution(opts, [c.bands["NIR"].path for c in self.captures], "MS")
-        opts = self._boundary(opts, [c.bands["NIR"].path for c in self.captures], proj, "MS")
+        opts = self._resolve_resolution(opts, [c.ref.path for c in self.captures], "MS")
+        opts = self._boundary(opts, [c.ref.path for c in self.captures], proj, "MS")
         self.ortho_ms = odm_runner.run_odm(
             proj, opts, log_path=self.work / "odm_ms.log", dry_run=o.get("dry_run", False),
             engine=o.get("engine", "docker"), odm_path=o.get("odm_path"), gpu=o.get("gpu", False),
@@ -128,7 +143,7 @@ class Pipeline:
                      or odm_runner.find_orthophoto(self.work / "odm_ms"))
         names = self.cfg.get("indices", ["NDVI", "GNDVI", "NDRE", "LCI"])
         self.index_paths = idx_mod.write_indices(ortho, self.out, self.prefix, names,
-                                                 band_order=self.cfg.get("band_order"))
+                                                 band_order=self.cfg.get("band_order") or getattr(self, "bands", None))
         self.log("지수 저장:", ", ".join(p.name for p in self.index_paths.values()))
 
     # 4) RGB 정사영상(선택) --------------------------------------------------

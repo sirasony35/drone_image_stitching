@@ -18,31 +18,34 @@ INDEX_DEFS = {
     "GNDVI": ("NIR", "G", "NIR", "G"),
     "NDRE": ("NIR", "RE", "NIR", "RE"),
     "LCI": ("NIR", "RE", "NIR", "R"),   # Pix4Dfields LCI = (NIR-RE)/(NIR+R)
+    "BNDVI": ("NIR", "B", "NIR", "B"),  # Blue 밴드가 있는 센서(Altum-PT 등)
 }
+# 필요시 추가 지수: 함수(dict[band->array]) -> array
+# 주의: 상수항(+0.16, +1)이 있는 지수는 반사율 절대값이 맞아야 의미가 있다.
+#       ODM camera+sun 보정 반사율은 밴드 공통 배율만큼 작게 나올 수 있어(정규화 지수는 영향 없음) 검증 후 사용.
 EXTRA_DEFS = {
-    # 필요시 추가 지수: 함수(dict[band->array]) -> array
     "OSAVI": lambda b: 1.16 * (b["NIR"] - b["R"]) / (b["NIR"] + b["R"] + 0.16),
+    "EVI": lambda b: 2.5 * (b["NIR"] - b["R"]) / (b["NIR"] + 6 * b["R"] - 7.5 * b["B"] + 1),
 }
+EXTRA_BANDS = {"OSAVI": ("NIR", "R"), "EVI": ("NIR", "R", "B")}
 
-BAND_ALIASES = {
-    "G": ("g", "green", "ms_g"), "R": ("r", "red", "ms_r"),
-    "RE": ("re", "rededge", "red edge", "ms_re"), "NIR": ("nir", "ms_nir"),
-}
+
+def bands_needed(name: str) -> set[str]:
+    return set(INDEX_DEFS[name]) if name in INDEX_DEFS else set(EXTRA_BANDS.get(name, ()))
 
 
 def band_map_from_raster(src, fallback_order=("G", "R", "RE", "NIR")) -> dict[str, int]:
-    """래스터 밴드 설명(description)으로 밴드 번호를 찾는다. 없으면 fallback_order 사용."""
+    """래스터 밴드 설명(description)으로 밴드 번호를 찾는다(Red, Green, Blue, NIR, RedEdge, LWIR, Panchro …).
+    밴드 설명이 하나도 없으면 fallback_order(밴드 순서) 사용."""
+    from .metadata import normalize_band
     found = {}
     for i, desc in enumerate(src.descriptions, start=1):
-        if not desc:
-            continue
-        d = desc.strip().lower()
-        for key, names in BAND_ALIASES.items():
-            if d in names or d == key.lower():
-                found[key] = i
-    if len(found) == 4:
+        key = normalize_band(desc)
+        if key and key not in found:
+            found[key] = i
+    if found:  # 이름으로 찾은 게 있으면 그대로(빠진 밴드는 호출하는 쪽에서 오류로 알림)
         return found
-    return {b: i + 1 for i, b in enumerate(fallback_order)}
+    return {b: i + 1 for i, b in enumerate(fallback_order) if i < src.count}
 
 
 def compute_index(name: str, b: dict[str, np.ndarray]) -> np.ndarray:
@@ -66,10 +69,18 @@ def write_indices(ortho_path: str | Path, out_dir: str | Path, prefix: str,
     out_dir.mkdir(parents=True, exist_ok=True)
     outs = {}
     with rasterio.open(ortho_path) as src:
+        need = set().union(*(bands_needed(n) for n in indices)) | {"NIR"}
         bmap = band_map_from_raster(src, band_order or ("G", "R", "RE", "NIR"))
-        alpha = None
-        if src.count >= 5:
-            alpha = src.count  # ODM: 마지막 밴드가 alpha
+        missing = need - set(bmap)
+        if missing:
+            raise ValueError(f"정사영상에 {sorted(missing)} 밴드가 없어 {list(indices)} 를 계산할 수 없습니다. "
+                             f"찾은 밴드: {bmap}. 설정 indices 를 줄이거나 band_order 를 지정하세요.")
+        bmap = {k: i for k, i in bmap.items() if k in need}  # 필요한 밴드만 읽기
+        from rasterio.enums import ColorInterp
+        alpha = next((i for i, ci in enumerate(src.colorinterp, 1) if ci == ColorInterp.alpha), None)
+        if alpha is None and src.count >= 5 and not src.descriptions[-1]:
+            alpha = src.count  # ODM: 이름 없는 마지막 밴드가 alpha
+        bmap = {k: i for k, i in bmap.items() if i != alpha}
         prof = dict(driver="GTiff", dtype="float32", count=1, width=src.width, height=src.height,
                     crs=src.crs, transform=src.transform, nodata=NODATA, compress="LZW",
                     tiled=True, blockxsize=256, blockysize=256, BIGTIFF="IF_SAFER", predictor=3)

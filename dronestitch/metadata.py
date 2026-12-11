@@ -1,7 +1,9 @@
-"""DJI M3M 원본 영상(XMP) 메타데이터 읽기와 촬영(capture) 단위 묶기.
+"""멀티스펙트럼 원본 영상(XMP) 메타데이터 읽기와 촬영(capture) 단위 묶기.
 
-M3M 멀티스펙트럼 파일명: DJI_<YYYYMMDDhhmmss>_<0001>_MS_<G|R|RE|NIR>.TIF
-RGB 파일명:             DJI_<YYYYMMDDhhmmss>_<0001>_D.JPG
+밴드는 파일명이 아니라 XMP 의 밴드 이름(Camera:BandName)으로 판정하므로 센서가 바뀌어도 자동 인식된다.
+  DJI Mavic 3M : DJI_<YYYYMMDDhhmmss>_<0001>_MS_<G|R|RE|NIR>.TIF   (G, R, RE, NIR)
+  MicaSense    : IMG_<0001>_<밴드번호>.tif                          (Altum-PT: B, G, R, RE, NIR, LWIR, PAN)
+RGB 파일명(DJI): DJI_<YYYYMMDDhhmmss>_<0001>_D.JPG
 """
 from __future__ import annotations
 
@@ -10,8 +12,22 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-MS_BANDS = ("G", "R", "RE", "NIR")
+MS_BANDS = ("G", "R", "RE", "NIR")          # Mavic 3M 기본값(하위 호환용). 실제 밴드는 원본에서 자동 인식
+BAND_ORDER = ("B", "G", "R", "RE", "NIR", "LWIR", "PAN")   # 표준 밴드 이름과 정렬 순서
+DEFAULT_EXCLUDE_BANDS = ("LWIR", "PAN")     # 해상도가 다른 열화상·전정색 밴드는 기본으로 정합에서 뺀다
+# XMP BandName → 표준 이름 (소문자, 공백·_·- 제거 후 비교)
+BAND_NAME_ALIASES = {
+    "B": ("b", "blue", "ms_b"),
+    "G": ("g", "green", "ms_g"),
+    "R": ("r", "red", "ms_r"),
+    "RE": ("re", "rededge", "ms_re", "rededge1", "redege"),
+    "NIR": ("nir", "nearinfrared", "ms_nir"),
+    "LWIR": ("lwir", "thermal", "longwaveinfrared", "tir"),
+    "PAN": ("pan", "panchro", "panchromatic"),
+}
+_ALIAS_LOOKUP = {a: k for k, names in BAND_NAME_ALIASES.items() for a in names}
 _MS_RE = re.compile(r"^DJI_(\d{14})_(\d{4})_MS_(G|R|RE|NIR)\.TIF$", re.I)
+_MICASENSE_RE = re.compile(r"^IMG_(\d{4})_(\d+)\.tiff?$", re.I)
 _RGB_RE = re.compile(r"^DJI_(\d{14})_(\d{4})_D\.JPG$", re.I)
 _ATTR_RE = re.compile(r'([\w-]+:\w+)="([^"]*)"')
 _ELEM_RE = re.compile(r"<([\w-]+:\w+)>([^<]+)</\1>")
@@ -22,11 +38,23 @@ _LI_RE = re.compile(r"<rdf:li>([^<]*)</rdf:li>")
 RTK_FLAG_NAMES = {0: "없음", 16: "단독측위(single)", 34: "float", 50: "fix"}
 
 
+def normalize_band(name: str | None) -> str | None:
+    """'Red edge', 'RedEdge', 'NIR', 'Panchro' 같은 밴드 이름을 표준 이름(B/G/R/RE/NIR/LWIR/PAN)으로."""
+    if not name:
+        return None
+    k = re.sub(r"[\s_\-]", "", str(name)).lower()
+    return _ALIAS_LOOKUP.get(k)
+
+
 def read_xmp(path: str | Path, max_bytes: int = 400_000) -> dict[str, str]:
-    """파일 앞부분에서 XMP 패킷을 찾아 {태그: 값} 사전으로 돌려준다(네임스페이스 접두어 제거)."""
+    """XMP 패킷을 찾아 {태그: 값} 사전으로 돌려준다(네임스페이스 접두어 제거).
+    보통 파일 앞부분에 있지만, 없으면(일부 MicaSense TIF) 파일 전체에서 한 번 더 찾는다."""
     with open(path, "rb") as f:
         data = f.read(max_bytes)
-    i, j = data.find(b"<x:xmpmeta"), data.find(b"</x:xmpmeta>")
+        i, j = data.find(b"<x:xmpmeta"), data.find(b"</x:xmpmeta>")
+        if (i < 0 or j < 0) and len(data) == max_bytes:
+            data += f.read()
+            i, j = data.find(b"<x:xmpmeta"), data.find(b"</x:xmpmeta>")
     if i < 0 or j < 0:
         return {}
     x = data[i:j].decode("utf-8", "ignore")
@@ -112,7 +140,7 @@ class BandImage:
 
     @property
     def lat(self):
-        return _f(self.xmp, "GpsLatitude")
+        return _f(self.xmp, "GpsLatitude")  # DJI XMP. MicaSense 는 EXIF GPS 에만 있음(ODM 은 EXIF 로 읽음)
 
     @property
     def lon(self):
@@ -125,29 +153,87 @@ class BandImage:
 
 @dataclass
 class Capture:
-    """같은 순간 촬영된 4밴드 묶음."""
+    """같은 순간 촬영된 밴드 묶음(M3M 4밴드, Altum-PT 7밴드 등)."""
     key: tuple[str, int]
     bands: dict[str, BandImage] = field(default_factory=dict)
+    expected: tuple[str, ...] = MS_BANDS
 
     @property
     def complete(self) -> bool:
-        return all(b in self.bands for b in MS_BANDS)
+        return all(b in self.bands for b in self.expected)
+
+    @property
+    def ref(self) -> BandImage:
+        """위치·고도·GSD 계산에 쓰는 대표 밴드(NIR, 없으면 첫 밴드)."""
+        return self.bands.get("NIR") or self.bands[sort_bands(self.bands)[0]]
 
 
-def scan_ms_folder(folders: list[str | Path], read_meta: bool = True) -> list[Capture]:
-    """비행 폴더(들)에서 MS TIF 를 찾아 capture 단위로 묶는다."""
-    caps: dict[tuple[str, int], Capture] = {}
+def sort_bands(names) -> list[str]:
+    return sorted(names, key=lambda b: (BAND_ORDER.index(b) if b in BAND_ORDER else 99, b))
+
+
+def _classify(p: Path, read_meta: bool):
+    """파일 하나 → (capture 키, 표준 밴드, 촬영번호, 시각, xmp). MS 원본이 아니면 None."""
+    if p.suffix.lower() not in (".tif", ".tiff"):
+        return None
+    m = _MS_RE.match(p.name)
+    if m:  # DJI: 파일명만으로 판정 가능(빠름)
+        xmp = read_xmp(p) if read_meta else {}
+        band = normalize_band(xmp.get("BandName")) or m.group(3).upper()
+        return (str(p.parent), int(m.group(2))), band, int(m.group(2)), m.group(1), xmp
+    xmp = read_xmp(p)
+    band = normalize_band(xmp.get("BandName"))
+    if not band:
+        return None
+    m = _MICASENSE_RE.match(p.name)
+    idx = int(m.group(1)) if m else 0
+    cid = xmp.get("CaptureId") or xmp.get("CaptureUUID")
+    key = (str(p.parent), idx) if m else (cid or str(p), idx)
+    ts = (xmp.get("DateTimeOriginal") or xmp.get("CreateDate") or "")[:19]
+    return key, band, idx, ts, xmp
+
+
+def detect_bands(captures: list[Capture], min_share: float = 0.5) -> tuple[str, ...]:
+    """전체 촬영의 절반 이상에 있는 밴드 = 이 센서의 밴드 구성."""
+    cnt = Counter(b for c in captures for b in c.bands)
+    n = max(1, len(captures))
+    return tuple(sort_bands(b for b, k in cnt.items() if k >= min_share * n))
+
+
+def scan_ms_folder(folders: list[str | Path], read_meta: bool = True,
+                   bands: list[str] | None = None,
+                   exclude: list[str] | None = DEFAULT_EXCLUDE_BANDS) -> list[Capture]:
+    """비행 폴더(들)에서 MS TIF 를 찾아 capture 단위로 묶는다.
+
+    bands   : 쓸 밴드를 직접 지정(예: ["B","G","R","RE","NIR"]). None 이면 원본에서 자동 인식
+    exclude : 자동 인식일 때 뺄 밴드(기본 LWIR, PAN — 해상도가 달라 MS 정합에 섞지 않음)
+    """
+    caps: dict[tuple, Capture] = {}
     for folder in folders:
-        folder = Path(folder)
-        for p in sorted(folder.rglob("*")):
-            m = _MS_RE.match(p.name)
-            if not m:
+        for p in sorted(Path(folder).rglob("*")):
+            r = _classify(p, read_meta)
+            if not r:
                 continue
-            ts, idx, band = m.group(1), int(m.group(2)), m.group(3).upper()
-            key = (str(p.parent), idx)
+            key, band, idx, ts, xmp = r
             cap = caps.setdefault(key, Capture(key))
-            cap.bands[band] = BandImage(p, band, idx, ts, read_xmp(p) if read_meta else {})
-    return [caps[k] for k in sorted(caps)]
+            cap.bands[band] = BandImage(p, band, idx, ts, xmp)
+    out = [caps[k] for k in sorted(caps, key=lambda k: (str(k[0]), k[1]))]
+    if bands:
+        use = tuple(sort_bands(normalize_band(b) or b.upper() for b in bands))
+    else:
+        use = tuple(b for b in detect_bands(out) if b not in set(exclude or ()))
+    for c in out:
+        c.bands = {b: c.bands[b] for b in sort_bands(c.bands) if b in use}
+        c.expected = use
+    return out
+
+
+def sensor_name(captures: list[Capture]) -> str:
+    for c in captures[:5]:
+        x = c.ref.xmp
+        if x.get("Model") or x.get("Make"):
+            return f"{x.get('Make', '')} {x.get('Model', '')}".strip()
+    return "unknown"
 
 
 def scan_rgb_folder(folders: list[str | Path]) -> list[Path]:
@@ -155,6 +241,29 @@ def scan_rgb_folder(folders: list[str | Path]) -> list[Path]:
     for folder in folders:
         out += [p for p in sorted(Path(folder).rglob("*")) if _RGB_RE.match(p.name)]
     return out
+
+
+def gps_latlon(path: str | Path, xmp: dict | None = None) -> tuple[float, float] | None:
+    """촬영 위치(위도, 경도). DJI 는 XMP, 그 밖의 센서는 EXIF GPS 에서 읽는다."""
+    x = xmp if xmp is not None else read_xmp(path)
+    lat, lon = _f(x, "GpsLatitude"), _f(x, "GpsLongitude")
+    if lat and lon:
+        return lat, lon
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            g = im.getexif().get_ifd(0x8825)
+        def dms(v):
+            d, m, s = (float(t) for t in v)
+            return d + m / 60 + s / 3600
+        lat, lon = dms(g[2]), dms(g[4])
+        if g.get(1, "N") in ("S", b"S"):
+            lat = -lat
+        if g.get(3, "E") in ("W", b"W"):
+            lon = -lon
+        return lat, lon
+    except Exception:
+        return None
 
 
 def summarize(captures: list[Capture]) -> dict:
@@ -165,7 +274,9 @@ def summarize(captures: list[Capture]) -> dict:
     for c in captures:
         if not c.complete:
             incomplete += 1
-        b = c.bands.get("NIR") or next(iter(c.bands.values()))
+        if not c.bands:
+            continue
+        b = c.ref
         flags[RTK_FLAG_NAMES.get(b.rtk_flag, str(b.rtk_flag))] += 1
         if b.rel_alt is not None:
             alts.append(b.rel_alt)
@@ -173,6 +284,8 @@ def summarize(captures: list[Capture]) -> dict:
             if bi.irradiance:
                 irr[name].append(bi.irradiance)
     return {
+        "sensor": sensor_name([c for c in captures if c.bands]) if captures else "unknown",
+        "bands": list(captures[0].expected) if captures else [],
         "captures": len(captures),
         "incomplete_captures": incomplete,
         "rtk_status": dict(flags),

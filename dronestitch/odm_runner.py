@@ -28,8 +28,13 @@ def prepare_project(project_dir: str | Path, images: list[Path], mode: str = "ha
     """ODM 프로젝트 폴더(<project>/images) 준비. 같은 드라이브면 하드링크(용량 0), 실패 시 복사."""
     img_dir = Path(project_dir) / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
+    from collections import Counter
+    dup = {n for n, k in Counter(Path(x).name for x in images).items() if k > 1}
     for src in images:
-        dst = img_dir / src.name
+        src = Path(src)
+        # MicaSense 는 SET 폴더마다 IMG_0000 부터 다시 번호를 매긴다 → 이름이 겹치면 상위 폴더명을 붙인다
+        name = f"{src.parent.parent.name}_{src.parent.name}_{src.name}" if src.name in dup else src.name
+        dst = img_dir / name
         if dst.exists():
             continue
         if mode == "hardlink":
